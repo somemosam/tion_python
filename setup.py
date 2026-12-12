@@ -7,14 +7,14 @@ here = os.path.abspath(os.path.dirname(__file__))
 
 req = []
 with open("requirements.txt") as f:
-    req.append(f.read())
+    req.extend(f.read().splitlines())
 
 setup(
     name='tion_btle',
     version='%%%VERSION%%%',
     long_description="Module for working with Tion breezers",
     url='https://github.com/TionAPI/tion_python/tree/dev',
-    install_requires=[req],
+    install_requires=req,
     description='Python module for interacting with Tion breezers',
     packages=find_packages(),
 )

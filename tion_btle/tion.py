@@ -4,7 +4,7 @@ import abc
 import asyncio
 import inspect
 import logging
-from asyncio import Semaphore
+from bleak_retry_connector import establish_connection
 from typing import Callable, List, final
 from time import localtime, strftime
 
@@ -30,11 +30,11 @@ def retry(retries: int = 2, delay: int = 0):
                     if inspect.iscoroutinefunction(f):
                         return await f(*args, **kwargs)
                     return f(*args, **kwargs)
-                except (exc.BleakError, exc.BleakDBusError) as _e:
+                except (exc.BleakError, exc.BleakDBusError, TimeoutError, asyncio.TimeoutError) as _e:
                     next_message = "Will try again" if i < retries else "Will not try again"
                     _LOGGER.warning("Got exception: %s. %s", str(_e), next_message)
                     last_warning_exception = _e
-                    if delay > 0:
+                    if delay > 0 and i < retries:
                         await asyncio.sleep(delay)
 
             _LOGGER.critical("Retry limit (%d) exceeded for %s(%s, %s)", retries, f.__name__, args, kwargs)
@@ -43,7 +43,7 @@ def retry(retries: int = 2, delay: int = 0):
             elif _LOGGER.level > logging.WARNING and last_warning_exception is not None:
                 _LOGGER.critical(f"Last exception was {last_warning_exception}")
 
-            raise MaxTriesExceededError
+            raise MaxTriesExceededError from last_warning_exception
 
         return wrapper
     return decor
@@ -81,6 +81,7 @@ class Tion:
 
     def __init__(self, mac: str | BLEDevice):
         self._mac = mac
+        self._device = mac
         self._btle: BleakClient = BleakClient(mac)
         self._next_btle_device: BleakClient | None = None
         self._delegation = TionDelegation()
@@ -103,7 +104,9 @@ class Tion:
         self.__connections_count: int = 0
         self.__notifications_enabled: bool = False
         self.have_breezer_state: bool = False
-        self._semaphore = Semaphore(1)
+        self._semaphore = asyncio.Lock()
+        self._exchange = asyncio.Lock()
+        self._response_timeout = 10.0
 
     @abc.abstractmethod
     async def _send_request(self, request: bytearray):
@@ -185,8 +188,12 @@ class Tion:
         Get current state from breezer
         :return: None
         """
+        async with self._exchange:
+            await self._read_state()
+
+    async def _read_state(self):
+        await self.connect()
         try:
-            await self.connect()
             await self._try_write(request=self.command_getStatus)
             response = await self._get_data_from_breezer()
         finally:
@@ -207,6 +214,9 @@ class Tion:
                           f"have_breezer_state={self.have_breezer_state}")
         else:
             await self.get_state_from_breezer()
+        return self._snapshot()
+
+    def _snapshot(self) -> dict:
         common = self.__generate_common_json()
         model_specific_data = self._generate_model_specific_json()
 
@@ -244,17 +254,23 @@ class Tion:
         except KeyError:
             pass
 
+        async with self._exchange:
+            await self._write_settings(new_settings)
+
+    async def _write_settings(self, new_settings):
+        await self.connect()
         try:
-            await self.connect()
-            current_settings = await self.get(skip_update=True)
+            if not self.have_breezer_state:
+                await self._read_state()
+            current_settings = self._snapshot()
 
             merged_settings = {**current_settings, **new_settings}
 
             encoded_request = self._encode_request(merged_settings)
             _LOGGER.debug("Will write %s", encoded_request)
             await self._send_request(encoded_request)
-            self._set_internal_state_from_request(new_settings)
             await self._get_data_from_breezer()
+            self._set_internal_state_from_request(new_settings)
         finally:
             await self.disconnect()
 
@@ -293,7 +309,12 @@ class Tion:
     async def _try_connect(self) -> bool:
         """Tries to connect with retries"""
         self.set_new_btle_device()
-        return await self._btle.connect()
+        if isinstance(self._device, BLEDevice):
+            self._btle = await asyncio.wait_for(
+                establish_connection(BleakClient, self._device, self.mac, max_attempts=1), 15
+            )
+            return True
+        return await asyncio.wait_for(self._btle.connect(), 15)
 
     @final
     async def _connect(self, need_notifications: bool = True):
@@ -315,9 +336,7 @@ class Tion:
     async def _disconnect(self):
         _LOGGER.debug(f"Disconnecting. {self.connection_status=}.")
         if self.connection_status != "disc":
-            await self._btle.disconnect()
-            async with self._semaphore:
-                self.set_new_btle_device()
+            await asyncio.wait_for(self._btle.disconnect(), 5)
 
         _LOGGER.debug(f"_disconnect done. {self.connection_status=}")
 
@@ -325,17 +344,19 @@ class Tion:
     @retry(retries=3)
     async def _try_write(self, request: bytearray):
         _LOGGER.debug(f"Writing {bytes(request).hex()} to {self.uuid_write}, {self.connection_status=}")
-        return await self._btle.write_gatt_char(
+        return await asyncio.wait_for(self._btle.write_gatt_char(
             self.uuid_write,
             request,
             False
-        )
+        ), 5)
 
     @final
     async def _enable_notifications(self):
         _LOGGER.debug(f"Enabling notification. {self.connection_status=}")
         try:
-            await self._btle.start_notify(self.uuid_notify, self._delegation.handleNotification)
+            await asyncio.wait_for(
+                self._btle.start_notify(self.uuid_notify, self._delegation.handleNotification), 5
+            )
         except exc.BleakError as e:
             _LOGGER.warning("Got exception %s while enabling notifications!" % str(e))
             raise e
@@ -500,24 +521,33 @@ class Tion:
 
     @final
     async def connect(self):
-        if self.__connections_count < 0:
-            self.__connections_count = 0
+        async with self._semaphore:
+            if not self.__connections_count:
+                self.have_breezer_state = False
+                try:
+                    await self._connect()
+                except BaseException:
+                    await self._close_session()
+                    raise
+            self.__connections_count += 1
 
-        if self.__connections_count == 0:
+    async def _close_session(self):
+        try:
+            await self._disconnect()
+        finally:
             self.have_breezer_state = False
-            async with self._semaphore:
-                await self._connect()
-
-        self.__connections_count += 1
+            self._delegation = TionDelegation()
+            self._data = bytearray()
+            self._got_new_sequence = False
+            self._btle = BleakClient(self._device)
 
     @final
     async def disconnect(self):
-        self.__connections_count -= 1
-        if self.__connections_count <= 0:
-            await self._disconnect()
-            self.have_breezer_state = False
-            while self._delegation.haveNewData:
-                _LOGGER.debug(f"Cleaning data in disconnect: {self._delegation.data=}")
+        async with self._semaphore:
+            if self.__connections_count:
+                self.__connections_count -= 1
+                if not self.__connections_count:
+                    await self._close_session()
 
     @property
     @abc.abstractmethod
@@ -546,28 +576,17 @@ class Tion:
 
         _LOGGER.debug("Collecting data")
 
-        i = 0
-
-        while i < 10:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._response_timeout
+        while loop.time() < deadline:
             if self._delegation.haveNewData:
-                byte_response = self._delegation.data
-                if self._collect_message(byte_response):
+                if self._collect_message(self._delegation.data):
                     self.have_breezer_state = True
-                    break
-                i = 0
+                    return self._data
+                await asyncio.sleep(0)
             else:
-                await asyncio.sleep(1)
-            i += 1
-        else:
-            _LOGGER.debug("Waiting too long for data")
-
-        if self.have_breezer_state:
-            result = self._data
-
-        else:
-            raise TionException("_get_data_from_breezer", "Could not get breezer state")
-
-        return result
+                await asyncio.sleep(min(0.05, max(0, deadline - loop.time())))
+        raise TionException("_get_data_from_breezer", "Could not get breezer state")
 
     @final
     def update_btle_device(self, new_device: str | BLEDevice):
@@ -584,5 +603,6 @@ class Tion:
             except AttributeError:
                 pass
 
-            self._btle = BleakClient(self._next_btle_device)
+            self._device = self._next_btle_device
+            self._btle = BleakClient(self._device)
             self._next_btle_device = None

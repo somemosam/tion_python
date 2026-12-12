@@ -1,1 +1,2 @@
 bleak>=0.14.3
+bleak-retry-connector>=2.13.1

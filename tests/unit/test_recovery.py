@@ -2,19 +2,23 @@ import asyncio
 from unittest.mock import AsyncMock, patch, Mock
 
 import pytest
+import pytest_asyncio
 from tion_btle.tion import Tion, TionException, retry
 
 
 @pytest.mark.asyncio
 async def test_timeout_retry():
     attempt = AsyncMock(side_effect=[TimeoutError(), True])
-    attempt.__name__ = "connect"
-    assert await retry(1)(attempt)()
+    @retry(1)
+    async def connect():
+        return await attempt()
+
+    assert await connect()
     assert attempt.await_count == 2
 
 
-@pytest.fixture
-def device():
+@pytest_asyncio.fixture
+async def device():
     with patch("tion_btle.tion.BleakClient"):
         yield Tion("00:11:22:33:44:55")
 
@@ -65,4 +69,3 @@ async def test_partial_packets_do_not_extend_deadline(device):
     finally:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)
-
