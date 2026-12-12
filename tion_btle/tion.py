@@ -19,7 +19,7 @@ class MaxTriesExceededError(Exception):
     pass
 
 
-def retry(retries: int = 2, delay: int = 0):
+def retry(retries: int = 2, delay: int = 0, *, retry_timeout: bool = True):
     def decor(f: Callable):
         async def wrapper(*args, **kwargs):
             last_info_exception = None
@@ -31,6 +31,8 @@ def retry(retries: int = 2, delay: int = 0):
                         return await f(*args, **kwargs)
                     return f(*args, **kwargs)
                 except (exc.BleakError, exc.BleakDBusError, TimeoutError, asyncio.TimeoutError) as _e:
+                    if not retry_timeout and isinstance(_e, (TimeoutError, asyncio.TimeoutError)):
+                        raise
                     next_message = "Will try again" if i < retries else "Will not try again"
                     _LOGGER.warning("Got exception: %s. %s", str(_e), next_message)
                     last_warning_exception = _e
@@ -341,7 +343,8 @@ class Tion:
         _LOGGER.debug(f"_disconnect done. {self.connection_status=}")
 
     @final
-    @retry(retries=3)
+    # A timed-out write may already have reached the device.
+    @retry(retries=3, retry_timeout=False)
     async def _try_write(self, request: bytearray):
         _LOGGER.debug(f"Writing {bytes(request).hex()} to {self.uuid_write}, {self.connection_status=}")
         return await asyncio.wait_for(self._btle.write_gatt_char(

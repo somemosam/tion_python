@@ -69,3 +69,30 @@ async def test_partial_packets_do_not_extend_deadline(device):
     finally:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_connector_and_cancelled_read(device, monkeypatch):
+    from bleak.backends.device import BLEDevice
+
+    client = Mock(is_connected=True, start_notify=AsyncMock(), disconnect=AsyncMock())
+    device._btle.is_connected = False
+    device.update_btle_device(BLEDevice(device.mac, "Tion", {}))
+    monkeypatch.setattr(Tion, "command_getStatus", b"status")
+    device._try_write = AsyncMock(side_effect=asyncio.CancelledError)
+    with patch("tion_btle.tion.establish_connection", AsyncMock(return_value=client)) as connect:
+        with pytest.raises(asyncio.CancelledError):
+            await device.get()
+        connect.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+    assert device._Tion__connections_count == 0
+    assert not device._exchange.locked()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_write_is_not_replayed(device):
+    write = AsyncMock(side_effect=asyncio.TimeoutError)
+    device._btle.write_gatt_char = write
+    with pytest.raises(asyncio.TimeoutError):
+        await device._try_write(b"command")
+    write.assert_awaited_once()
